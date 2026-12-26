@@ -1,0 +1,13 @@
+# A free trycloudflare.com address. No account needed, but the address is new after every restart.
+[Unit]
+Description=Quick Cloudflare tunnel to skyview
+After=skyview.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:8650
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

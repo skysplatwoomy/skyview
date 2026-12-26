@@ -1,0 +1,117 @@
+namespace skyview
+
+priv const RADIUS: f64 = 6378137.0
+priv const PI: f64 = 3.141592653589793
+
+priv fn radians(d: f64) -> f64 { d * PI / 180.0 }
+priv fn degrees(r: f64) -> f64 { r * 180.0 / PI }
+priv fn atanh(x: f64) -> f64 { 0.5 * ((1.0 + x) / (1.0 - x)).ln() }
+
+/// A square Web Mercator frame around a place, `half` projected metres each way.
+@derive(Copy)
+priv struct Frame { x: f64, y: f64, half: f64 }
+
+priv fn mercator_y(lat: f64) -> f64 { RADIUS * (PI / 4.0 + radians(lat) / 2.0).tan().ln() }
+priv fn mercator_lat(y: f64) -> f64 { degrees(2.0 * (y / RADIUS).exp().atan() - PI / 2.0) }
+
+/// `span_km` is measured on the ground, so the projected width grows away from the equator.
+priv fn frame(lat: f64, lon: f64, span_km: f64) -> Frame {
+    Frame { x: radians(lon) * RADIUS, y: mercator_y(lat), half: span_km * 500.0 / radians(lat).cos() }
+}
+
+priv fn bounds(f: Frame) -> str {
+    let out = ""
+    std.text.push_f64(mut out, f.x - f.half, 1)
+    out.push(",")
+    std.text.push_f64(mut out, f.y - f.half, 1)
+    out.push(",")
+    std.text.push_f64(mut out, f.x + f.half, 1)
+    out.push(",")
+    std.text.push_f64(mut out, f.y + f.half, 1)
+    out
+}
+
+/// Degrees the sun stands above the horizon (NOAA's low-precision formula, good to about 0.1).
+priv fn sun_elevation(lat: f64, lon: f64, epoch: i64) -> f64 {
+    let d = epoch.to_f64() / 86400.0 - 10957.5
+    let g = radians(357.529 + 0.98560028 * d)
+    let q = 280.459 + 0.98564736 * d
+    let l = radians(q + 1.915 * g.sin() + 0.020 * (2.0 * g).sin())
+    let e = radians(23.439 - 0.00000036 * d)
+    let ra = (e.cos() * l.sin()).atan2(l.cos())
+    let decl = (e.sin() * l.sin()).asin()
+    let hour = radians(280.46061837 + 360.98564736629 * d + lon) - ra
+    let p = radians(lat)
+    degrees((p.sin() * decl.sin() + p.cos() * decl.cos() * hour.cos()).asin())
+}
+
+/// True when it has been dark here without a break from `then` until `now`.
+priv fn same_night(lat: f64, lon: f64, then: i64, now: i64) -> bool {
+    if now - then > 43200 || then > now { return false }
+    let t = then
+    while t < now {
+        if sun_elevation(lat, lon, t) > 0.0 { return false }
+        t += 900
+    }
+    sun_elevation(lat, lon, now) <= 0.0
+}
+
+/// Degrees of arc between a place and the point under a geostationary satellite.
+priv fn view_angle(lat: f64, lon: f64, satellite_lon: f64) -> f64 {
+    degrees((radians(lat).cos() * radians(lon - satellite_lon).cos()).acos())
+}
+
+/// WGS84 latitude and longitude to UTM metres (Krueger series, sub-millimetre in a zone).
+priv fn utm(lat: f64, lon: f64, zone: u32, south: bool) -> (f64, f64) {
+    let f = 1.0 / 298.257223563
+    let n = f / (2.0 - f)
+    let scale = 0.9996 * RADIUS / (1.0 + n) * (1.0 + n * n / 4.0 + n * n * n * n / 64.0)
+    let s = radians(lat).sin()
+    let c = 2.0 * n.sqrt() / (1.0 + n)
+    let t = (atanh(s) - c * atanh(c * s)).sinh()
+    let dl = radians(lon - (zone.to_f64() * 6.0 - 183.0))
+    let xi = t.atan2(dl.cos())
+    let eta = atanh(dl.sin() / (1.0 + t * t).sqrt())
+    let a: [f64; 3] = [
+        n / 2.0 - 2.0 * n * n / 3.0 + 5.0 * n * n * n / 16.0,
+        13.0 * n * n / 48.0 - 3.0 * n * n * n / 5.0,
+        61.0 * n * n * n / 240.0,
+    ]
+    let e = eta
+    let y = xi
+    for i in 0..3 {
+        let k = 2.0 * (i + 1).to_f64()
+        e += a[i] * (k * xi).cos() * (k * eta).sinh()
+        y += a[i] * (k * xi).sin() * (k * eta).cosh()
+    }
+    (500000.0 + scale * e, scale * y + (if south { 10000000.0 } else { 0.0 }))
+}
+
+priv fn near(a: f64, b: f64, tolerance: f64) -> bool { (a - b).abs() < tolerance }
+
+test "UTM matches a published control point" {
+    // CN Tower, 43 38 33.24 N 79 23 13.7 W: 17T 630084 4833438.
+    let (e, n) = utm(43.6425667, -79.3871389, 17, false)
+    assert near(e, 630084.0, 1.0)
+    assert near(n, 4833438.0, 1.0)
+}
+
+test "mercator round trips and frames are ground sized" {
+    assert near(mercator_lat(mercator_y(51.5)), 51.5, 0.0000001)
+    let f = frame(60.0, 0.0, 10.0)
+    assert near(f.half, 10000.0, 0.01)
+}
+
+test "the sun is up at noon and down at midnight in London" {
+    // 2026-12-21, near the solstice: the noon sun stands at 90 - 51.5 - 23.44.
+    let noon = sun_elevation(51.5, 0.0, 1797854400)
+    assert near(noon, 15.06, 0.3)
+    assert sun_elevation(51.5, 0.0, 1797811200) < -50.0
+}
+
+test "one night stays one night until sunrise" {
+    let two = 1797818400
+    assert same_night(51.5, 0.0, two - 3600, two)
+    assert !same_night(51.5, 0.0, two - 3600, two + 36000)
+    assert !same_night(51.5, 0.0, two - 86400, two)
+}

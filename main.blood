@@ -1,0 +1,216 @@
+namespace skyview
+
+/// Used unless `SKYVIEW_PORT` says otherwise. The server only ever listens on 127.0.0.1.
+priv const PORT: u16 = 8650
+
+priv fn port_from(text: str) -> Option<u16> {
+    if text.is_empty() { return .Some(PORT) }
+    let n = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
+/// Pictures being drawn at once. Past 32 waiting, visitors are told to retry.
+priv const WORKERS: u64 = 6
+
+@derive(std.Json)
+priv struct Choice { id: str, name: str, time: i64 }
+
+/// What the page needs to caption a picture. Travels in the `X-View` header beside it.
+@derive(std.Json)
+priv struct Caption {
+    id: str
+    name: str
+    kind: str
+    time: i64
+    lat: f64
+    lon: f64
+    span: f64
+    least: f64
+    most: f64
+    cloud: f64
+    dark: bool
+    auto: bool
+    /// When a newer Sentinel scene was passed over for being solid white, its time; else 0.
+    white: i64
+    options: Vec<Choice>
+}
+
+priv fn kind_name(p: Pick) -> str {
+    match p.kind {
+        .Sentinel => "sentinel",
+        .Geostationary => if p.layer.ends_with("Infrared") || p.layer.ends_with("ir108") { "infrared" } else { "weather" },
+        .Night => "night",
+        .Daylight => "day",
+    }
+}
+
+priv struct Query { pairs: Vec<(str, str)> }
+
+priv fn Query.text(q: Query, name: str) -> str {
+    for p in q.pairs { if p.0 == name { return p.1.clone() } }
+    ""
+}
+
+/// A number within bounds. NaN fails both comparisons and is refused.
+priv fn Query.number(q: Query, name: str, low: f64, high: f64) -> Option<f64> {
+    let v = try { std.num.parse_f64(q.text(name))? } catch { std.Malformed { .. } => return .None }
+    if v >= low && v <= high { .Some(v) } else { .None }
+}
+
+priv fn guarded(move r: http.Response) -> http.Response {
+    r.with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Permissions-Policy", "geolocation=(self)")
+        .with_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+}
+
+priv fn refuse(status: u16, text: str) -> http.Response {
+    http.Response.text(status, text.clone()).with_header("Cache-Control", "no-store")
+}
+
+/// About a kilometre: close enough to centre a picture without passing on where someone stands.
+priv fn coarse(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+priv fn latest(cache: Shared<Mutex<Cache>>, q: Query) -> http.Response
+    needs { http.Client, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let place = (q.number("lat", -85.0, 85.0), q.number("lon", -180.0, 180.0))
+    let (.Some(la), .Some(lo)) = place else { return refuse(400, "lat (-85 to 85) and lon (-180 to 180) are required") }
+    let (lat, lon) = (coarse(la), coarse(lo))
+    let want = q.text("source")
+    let now = epoch()
+    let picks = survey(cache, lat, lon, now)
+    let options: Vec<Choice> = []
+    for p in picks {
+        if !options.any({ o => o.id == p.id }) {
+            options.push(Choice { id: p.id.clone(), name: p.name.clone(), time: p.time })
+        }
+    }
+    let white: i64 = 0
+    for p in picks {
+        if !want.is_empty() && p.id != want { continue }
+        let span = (q.number("span", 1.0, 10000.0) ?? p.span).max(p.least).min(p.most)
+        let .Some(shot) = draw(cache, p, lat, lon, span) else { continue }
+        if shot.white && want.is_empty() {
+            white = shot.time
+            continue
+        }
+        for o in mut options { if o.id == p.id { o.time = shot.time } }
+        let caption = Caption {
+            id: p.id.clone(), name: p.name.clone(), kind: kind_name(p), time: shot.time, lat, lon, span,
+            least: p.least, most: p.most, cloud: p.cloud ?? -1.0, dark: sun_elevation(lat, lon, now) <= 0.0,
+            auto: want.is_empty(), white, options: options.clone()
+        }
+        return http.Response.bytes(200, shot.jpeg.clone())
+            .with_content_type("image/jpeg")
+            .with_header("X-View", std.json.encode(caption))
+            .with_header("Cache-Control", "private, max-age=60")
+    }
+    refuse(502, "No satellite service returned a picture for this place just now")
+}
+
+priv fn outlines(cache: Shared<Mutex<Cache>>, q: Query) -> http.Response needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let place = (q.number("lat", -85.0, 85.0), q.number("lon", -180.0, 180.0), q.number("span", 1.0, 4000.0))
+    let (.Some(lat), .Some(lon), .Some(span)) = place else { return refuse(400, "lat, lon and span are required") }
+    let box = bounds(frame(coarse(lat), coarse(lon), span))
+    let url = "https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&STYLES=&CRS=EPSG:3857&WIDTH=$SIDE&HEIGHT=$SIDE&FORMAT=image/png&TRANSPARENT=true&LAYERS=Coastlines_15m,Reference_Features_15m&BBOX=$box"
+    let .Some(png) = fetch_cached(cache, "lines $box", http.ClientRequest.get(url), DAY) else { return refuse(502, "No outlines") }
+    http.Response.bytes(200, png).with_content_type("image/png").with_header("Cache-Control", "private, max-age=86400")
+}
+
+priv fn places(cache: Shared<Mutex<Cache>>, q: Query) -> http.Response needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let name = q.text("q").trim().clone()
+    if name.len() < 2 || name.len() > 80 { return refuse(400, "q must be 2 to 80 bytes") }
+    let query = ""
+    std.url.encode_component(mut query, name)
+    let url = "https://geocoding-api.open-meteo.com/v1/search?count=6&format=json&name=$query"
+    let .Some(json) = fetch_cached(cache, "place $name", http.ClientRequest.get(url), 3600) else { return refuse(502, "Place search is unavailable") }
+    http.Response.bytes(200, json).with_content_type("application/json").with_header("Cache-Control", "private, max-age=3600")
+}
+
+/// Runs on the reactor thread: only the page itself is answered here.
+priv layer Site: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/", 0, .Discard)?
+        b.add_with_plan(.Get, "/latest.jpg", 1, .Worker {})?
+        b.add_with_plan(.Get, "/outlines.png", 2, .Worker {})?
+        b.add_with_plan(.Get, "/places", 3, .Worker {})?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(guarded(r.clone())) }
+        .Reply(guarded(http.Response.text(200, page()).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-cache")))
+    }
+}
+
+/// Runs on the worker pool, where waiting on a satellite service holds up nobody else.
+priv layer Painter(cache: Shared<Mutex<Cache>>): http.WorkerHandler
+    needs { http.Client, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let q = Query { pairs: http.parse_query_pairs(std.text.from_utf8_lossy(req.query())) ?? [] }
+        .Reply(guarded(match meta.route_id {
+            1 => latest(cache, q),
+            2 => outlines(cache, q),
+            _ => places(cache, q),
+        }))
+    }
+}
+
+priv fn serve(cache: Shared<Mutex<Cache>>, port: u16)
+    needs { http.Client, http.SseHub, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError, http.WorkerLimitExceeded } {
+    let workers = std.num.min(WORKERS, http.WorkerPool.max_workers())
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers, offload: http.OffloadOptions { max_in_flight: 32 } })?
+    defer http.WorkerPool.release(move pool)
+    let config = http.ServerConfig { port, config: http.Config { max_body: 0, idle_ms: 60000 }, max_conns: 256 }
+    let (server, handle) = http.BoundServer.bind(config)?
+    defer http.ServerHandle.release(move handle)
+    std.sys.Stdio.eprintln("skyview: http://127.0.0.1:$port/")
+    provide { Painter(cache) } {
+        scope {
+            let work = fork { pool.run() }
+            provide { Site, http.WorkerLane.FromPool(pool), http.Ticker.None, http.PipeLane.None } {
+                try { http.BoundServer.run(move server)? } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("skyview: the server stopped on a network error")
+                    conflict => std.sys.Stdio.eprintln("skyview: ${std.text.show(conflict)}")
+                }
+            }
+            pool.close()
+            std.tasks.Task.join_ok(move work)
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(port) = port_from(std.sys.Env.var("SKYVIEW_PORT") ?? "") else {
+        std.sys.Stdio.eprintln("skyview: SKYVIEW_PORT must be a number from 1 to 65535")
+        return 2
+    }
+    let cache = Shared.new_mutex(Cache { entries: [] })
+    defer Shared.release_mutex(move cache)
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), http.SseHub.None } {
+        try { serve(cache, port)? } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("skyview: could not listen on port $port")
+            http.WorkerLimitExceeded { .. } => std.sys.Stdio.eprintln("skyview: too few threads")
+        }
+    }
+    1
+}
+
+test "query numbers are bounded and NaN is refused" {
+    let q = Query { pairs: http.parse_query_pairs("lat=51.5&lon=nan&span=1e9")? }
+    assert q.number("lat", -85.0, 85.0) == .Some(51.5)
+    assert q.number("lon", -180.0, 180.0).is_none()
+    assert q.number("span", 1.0, 4000.0).is_none()
+    assert q.number("absent", 0.0, 1.0).is_none()
+}
+
+test "the port comes from the environment or the default" {
+    assert port_from("") == .Some(PORT)
+    assert port_from("9000") == .Some(9000)
+    assert port_from("0").is_none()
+    assert port_from("65536").is_none()
+    assert port_from("http").is_none()
+}

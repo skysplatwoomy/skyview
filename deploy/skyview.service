@@ -1,0 +1,12 @@
+[Unit]
+Description=skyview satellite picture server
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/skyview
+# Environment=SKYVIEW_PORT=8650
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

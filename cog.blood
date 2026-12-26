@@ -1,0 +1,252 @@
+namespace skyview
+
+/// Side of every image this server returns.
+priv const SIDE: u64 = 1280
+
+/// One resolution level of a tiled, deflated RGB GeoTIFF.
+priv struct Level {
+    width: u64
+    height: u64
+    tile: u64
+    offsets: Vec<u64>
+    lengths: Vec<u64>
+}
+
+priv struct Cog {
+    levels: Vec<Level>
+    west: f64
+    north: f64
+    metres: f64
+    epsg: u32
+}
+
+@derive(Copy)
+priv struct BadTiff {}
+
+priv fn le(data: [u8], at: u64, size: u64) -> u64 fails { BadTiff } {
+    if at > data.len() || data.len() - at < size { fail BadTiff {} }
+    let v: u64 = 0
+    for i in 0..size { v |= data[at + i].to_u64() << (8 * i) }
+    v
+}
+
+priv fn le_f64(data: [u8], at: u64) -> f64 fails { BadTiff } { std.f64.from_bits(le(data, at, 8)?) }
+
+/// The values of a SHORT or LONG tag, inline or pointed to.
+priv fn numbers(data: [u8], entry: u64) -> Vec<u64> fails { BadTiff } {
+    let size: u64 = match le(data, entry + 2, 2)? {
+        3 => 2,
+        4 => 4,
+        _ => fail BadTiff {},
+    }
+    let count = le(data, entry + 4, 4)?
+    if count > 20000 { fail BadTiff {} }
+    let start = if count * size <= 4 { entry + 8 } else { le(data, entry + 8, 4)? }
+    let out: Vec<u64> = []
+    for i in 0..count { out.push(le(data, start + i * size, size)?) }
+    out
+}
+
+/// Reads the directories at the front of a cloud-optimised GeoTIFF. Anything that is not the
+/// 8-bit RGB, deflate, horizontal-predictor layout of a Sentinel-2 true-colour file is refused.
+priv fn parse_cog(data: [u8]) -> Cog fails { BadTiff } {
+    if le(data, 0, 4)? != 0x002a4949 { fail BadTiff {} }
+    let cog = Cog { levels: [], west: 0.0, north: 0.0, metres: 0.0, epsg: 0 }
+    let at = le(data, 4, 4)?
+    while at != 0 && cog.levels.len() < 12 {
+        let level = Level { width: 0, height: 0, tile: 0, offsets: [], lengths: [] }
+        let (compression, predictor, samples): (u64, u64, u64) = (0, 0, 0)
+        let count = le(data, at, 2)?
+        for i in 0..count {
+            let entry = at + 2 + 12 * i
+            match le(data, entry, 2)? {
+                256 => { level.width = numbers(data, entry)?.get(0) ?? 0 },
+                257 => { level.height = numbers(data, entry)?.get(0) ?? 0 },
+                259 => { compression = numbers(data, entry)?.get(0) ?? 0 },
+                277 => { samples = numbers(data, entry)?.get(0) ?? 0 },
+                317 => { predictor = numbers(data, entry)?.get(0) ?? 0 },
+                322 => { level.tile = numbers(data, entry)?.get(0) ?? 0 },
+                324 => { level.offsets = numbers(data, entry)? },
+                325 => { level.lengths = numbers(data, entry)? },
+                33550 => { cog.metres = le_f64(data, le(data, entry + 8, 4)?)? },
+                33922 => {
+                    let p = le(data, entry + 8, 4)?
+                    cog.west = le_f64(data, p + 24)?
+                    cog.north = le_f64(data, p + 32)?
+                },
+                34735 => {
+                    let keys = numbers(data, entry)?
+                    let k: u64 = 4
+                    while k + 3 < keys.len() {
+                        if keys[k] == 3072 { cog.epsg = keys[k + 3].to_u32() }
+                        k += 4
+                    }
+                },
+                _ => {},
+            }
+        }
+        if compression != 8 || predictor != 2 || samples != 3 { fail BadTiff {} }
+        if level.width == 0 || level.width > 40000 || level.height == 0 || level.height > 40000 { fail BadTiff {} }
+        if level.tile < 16 || level.tile > 2048 { fail BadTiff {} }
+        let tiles = across(level) * ((level.height + level.tile - 1) / level.tile)
+        if level.offsets.len() != tiles || level.lengths.len() != tiles { fail BadTiff {} }
+        cog.levels.push(move level)
+        at = le(data, at + 2 + 12 * count, 4)?
+    }
+    let zone = cog.epsg % 100
+    if cog.levels.is_empty() || cog.metres <= 0.0 || zone < 1 || zone > 60 { fail BadTiff {} }
+    if cog.epsg / 100 != 326 && cog.epsg / 100 != 327 { fail BadTiff {} }
+    cog
+}
+
+priv fn across(level: Level) -> u64 { (level.width + level.tile - 1) / level.tile }
+
+/// Inflates one tile and undoes the horizontal differencing.
+priv fn open_tile(packed: [u8], side: u64) -> Option<Vec<u8>> {
+    let options = std.compress.deflate.Options { max_out: side * side * 3, size_hint: side * side * 3 }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(packed, options) else { return .None }
+    if raw.len() != side * side * 3 { return .None }
+    let stride = side * 3
+    for row in 0..side {
+        let base = row * stride
+        for i in 3..stride { raw[base + i] = raw[base + i].wrapping_add(raw[base + i - 3]) }
+    }
+    .Some(raw)
+}
+
+/// Where each output pixel falls in the raster, kept on a coarse lattice. The projection is so
+/// close to linear over one cell that interpolating is exact to a hundredth of a pixel.
+priv const CELL: u64 = 16
+
+priv struct Lattice { xs: Vec<f64>, ys: Vec<f64>, side: u64 }
+
+priv fn lattice(cog: Cog, level: Level, f: Frame) -> Lattice {
+    let side = SIDE / CELL + 1
+    let metres = cog.metres * cog.levels[0].width.to_f64() / level.width.to_f64()
+    let out = Lattice { xs: [], ys: [], side }
+    let step = 2.0 * f.half / SIDE.to_f64()
+    for row in 0..side {
+        let lat = mercator_lat(f.y + f.half - step * ((row * CELL).to_f64() + 0.5))
+        for col in 0..side {
+            let lon = degrees((f.x - f.half + step * ((col * CELL).to_f64() + 0.5)) / RADIUS)
+            let (e, n) = utm(lat, lon, cog.epsg % 100, cog.epsg / 100 == 327)
+            out.xs.push((e - cog.west) / metres - 0.5)
+            out.ys.push((cog.north - n) / metres - 0.5)
+        }
+    }
+    out
+}
+
+/// The pixels of one level that the frame needs.
+@derive(Copy)
+priv struct Window { x: u64, y: u64, w: u64, h: u64 }
+
+priv fn window(l: Lattice, level: Level) -> Option<Window> {
+    let (x0, y0, x1, y1) = (l.xs[0], l.ys[0], l.xs[0], l.ys[0])
+    for x in l.xs { x0 = x0.min(x); x1 = x1.max(x) }
+    for y in l.ys { y0 = y0.min(y); y1 = y1.max(y) }
+    if x1 < 0.0 || y1 < 0.0 || x0 >= level.width.to_f64() || y0 >= level.height.to_f64() { return .None }
+    let (left, top) = (x0.to_u64(), y0.to_u64())
+    let right = std.num.min(x1.to_u64() + 2, level.width)
+    let bottom = std.num.min(y1.to_u64() + 2, level.height)
+    if right <= left || bottom <= top { return .None }
+    .Some(Window { x: left, y: top, w: right - left, h: bottom - top })
+}
+
+/// The coarsest level that still has a source pixel for every output pixel.
+priv fn best_level(cog: Cog, span_km: f64) -> u64 {
+    let want = span_km * 1000.0 / SIDE.to_f64() * 1.1
+    let best: u64 = 0
+    for i in 0..cog.levels.len() {
+        if cog.metres * cog.levels[0].width.to_f64() / cog.levels[i].width.to_f64() <= want { best = i }
+    }
+    best
+}
+
+@derive(Copy)
+priv struct TileJob { index: u64, offset: u64, length: u64 }
+
+priv fn tile_jobs(level: Level, w: Window) -> Vec<TileJob> {
+    let out: Vec<TileJob> = []
+    for row in w.y / level.tile..(w.y + w.h - 1) / level.tile + 1 {
+        for col in w.x / level.tile..(w.x + w.w - 1) / level.tile + 1 {
+            let index = row * across(level) + col
+            out.push(TileJob { index, offset: level.offsets[index], length: level.lengths[index] })
+        }
+    }
+    out
+}
+
+/// Copies the part of a decoded tile that lies in the window into the window's RGB raster.
+priv fn paste(mut raster: Vec<u8>, w: Window, level: Level, index: u64, tile: [u8]) {
+    let left = index % across(level) * level.tile
+    let top = index / across(level) * level.tile
+    let x0 = std.num.max(left, w.x)
+    let x1 = std.num.min(left + level.tile, w.x + w.w)
+    let y1 = std.num.min(top + level.tile, w.y + w.h)
+    let y = std.num.max(top, w.y)
+    while y < y1 && x0 < x1 {
+        let from = ((y - top) * level.tile + x0 - left) * 3
+        let to = ((y - w.y) * w.w + x0 - w.x) * 3
+        for i in 0..(x1 - x0) * 3 { raster[to + i] = tile[from + i] }
+        y += 1
+    }
+}
+
+/// Resamples the raster into a north-up Web Mercator image. Ground outside the scene, which
+/// Sentinel marks as pure black, comes out transparent.
+priv fn resample_window(raster: [u8], w: Window, l: Lattice) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity(SIDE * SIDE * 4)
+    let cell = CELL.to_f64()
+    for row in 0..SIDE {
+        let fy = (row % CELL).to_f64() / cell
+        for col in 0..SIDE {
+            let a = row / CELL * l.side + col / CELL
+            let b = a + l.side
+            let fx = (col % CELL).to_f64() / cell
+            let px = (l.xs[a] * (1.0 - fx) + l.xs[a + 1] * fx) * (1.0 - fy) + (l.xs[b] * (1.0 - fx) + l.xs[b + 1] * fx) * fy
+            let py = (l.ys[a] * (1.0 - fx) + l.ys[a + 1] * fx) * (1.0 - fy) + (l.ys[b] * (1.0 - fx) + l.ys[b + 1] * fx) * fy
+            let sx = px - w.x.to_f64()
+            let sy = py - w.y.to_f64()
+            if sx < 0.0 || sy < 0.0 || sx >= (w.w - 1).to_f64() || sy >= (w.h - 1).to_f64() {
+                for _i in 0..4 { pixels.push(0) }
+                continue
+            }
+            let (ix, iy) = (sx.to_u64(), sy.to_u64())
+            let (tx, ty) = (sx - ix.to_f64(), sy - iy.to_f64())
+            let p = (iy * w.w + ix) * 3
+            let q = p + w.w * 3
+            let sum: u64 = 0
+            for c in 0..3 {
+                let top = raster[p + c].to_f64() * (1.0 - tx) + raster[p + 3 + c].to_f64() * tx
+                let low = raster[q + c].to_f64() * (1.0 - tx) + raster[q + 3 + c].to_f64() * tx
+                let v = (top * (1.0 - ty) + low * ty + 0.5).to_u8()
+                sum += v.to_u64()
+                pixels.push(v)
+            }
+            pixels.push(if sum == 0 { 0 } else { 255 })
+        }
+    }
+    image.Image { w: SIDE.to_u32(), h: SIDE.to_u32(), pixels }
+}
+
+test "a truncated or foreign file is refused" {
+    assert (try parse_cog("II")).is_err()
+    assert (try parse_cog("GIF89a, not a tiff at all")).is_err()
+    let header: Vec<u8> = b"II\x2a\x00\xff\xff\xff\x7f"
+    assert (try parse_cog(header)).is_err()
+}
+
+test "tiles are pasted where they belong" {
+    let level = Level { width: 32, height: 32, tile: 16, offsets: [0, 1, 2, 3], lengths: [1, 1, 1, 1] }
+    let w = Window { x: 14, y: 14, w: 4, h: 4 }
+    let jobs = tile_jobs(level, w)
+    assert jobs.len() == 4
+    let raster: Vec<u8> = Vec.filled(48, 0)
+    for job in jobs {
+        let tile: Vec<u8> = Vec.filled(768, job.index.to_u8() + 1)
+        paste(mut raster, w, level, job.index, tile)
+    }
+    assert raster[0] == 1 && raster[9] == 2
+    assert raster[36] == 3 && raster[47] == 4
+}

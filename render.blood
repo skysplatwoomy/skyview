@@ -1,0 +1,162 @@
+namespace skyview
+
+/// A finished JPEG, the moment it really shows, and whether it is nothing but white.
+priv struct Picture { jpeg: Vec<u8>, time: i64, white: bool = false }
+
+@derive(Copy)
+priv struct Look { total: u64 = 0, solid: u64 = 0, white: u64 = 0, low: u64 = 765, high: u64 = 0 }
+
+/// Samples the middle `eighths` of an image.
+priv fn look(img: image.Image, eighths: u64) -> Look {
+    let (w, h) = (img.w.to_u64(), img.h.to_u64())
+    let out = Look {}
+    let y = h * (8 - eighths) / 16
+    while y < h * (8 + eighths) / 16 {
+        let x = w * (8 - eighths) / 16
+        while x < w * (8 + eighths) / 16 {
+            let p = (y * w + x) * 4
+            out.total += 1
+            if img.pixels[p + 3] > 200 {
+                out.solid += 1
+                let v = img.pixels[p].to_u64() + img.pixels[p + 1].to_u64() + img.pixels[p + 2].to_u64()
+                if v > 740 { out.white += 1 }
+                out.low = std.num.min(out.low, v)
+                out.high = std.num.max(out.high, v)
+            }
+            x += 4
+        }
+        y += 4
+    }
+    out
+}
+
+/// True when the middle of the image is really there. Map services answer 200 with an empty
+/// tile for a time they have not processed yet, so their pictures must also not be one flat
+/// colour. A Sentinel scene may be: thick cloud saturates it.
+priv fn has_middle(img: image.Image, flat_ok: bool) -> bool {
+    let m = look(img, 2)
+    m.total > 0 && m.solid * 10 >= m.total * 9 && (flat_ok || m.high > m.low)
+}
+
+/// Cloud or snow so bright that nothing else shows.
+priv fn whited_out(img: image.Image) -> bool {
+    let m = look(img, 8)
+    m.white * 10 >= m.total * 9
+}
+
+/// Himawari's visible band arrives as raw reflectance, far darker than the eye would see it.
+priv fn lift(mut img: image.Image) {
+    let curve: Vec<u8> = []
+    for i in 0..256 { curve.push(((i.to_f64() / 255.0).pow(0.5) * 255.0).to_u8()) }
+    for i in 0..img.pixels.len() {
+        if i % 4 != 3 { img.pixels[i] = curve[img.pixels[i].to_u64()] }
+    }
+}
+
+priv fn to_jpeg(img: image.Image) -> Option<Vec<u8>> {
+    try { .Some(image.jpeg_encode_420(image.flatten_rgba(img, 0x10141a)?, 88)?) } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+}
+
+priv fn map_request(p: Pick, f: Frame) -> http.ClientRequest {
+    // PNG tells empty from black, but EUMETSAT's takes ten times as long to arrive.
+    let base = if p.feed is .Gibs {
+        "https://gibs.earthdata.nasa.gov/wms/epsg3857/best/wms.cgi?FORMAT=image/png&TRANSPARENT=true"
+    } else {
+        "https://view.eumetsat.int/geoserver/wms?FORMAT=image/jpeg"
+    }
+    http.ClientRequest.get("$base&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&STYLES=&CRS=EPSG:3857&WIDTH=$SIDE&HEIGHT=$SIDE&LAYERS=${p.layer}&TIME=${p.stamp}&BBOX=${bounds(f)}")
+}
+
+priv fn draw_map(p: Pick, f: Frame) -> Option<Vec<u8>> needs { http.Client, std.sys.Stdio } {
+    let body = fetch(map_request(p, f))?
+    let img = try { image.decode(body, image.Caps.default())? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+    if !has_middle(img, false) { return .None }
+    if p.feed is .Eumetsat { return .Some(body) }
+    if p.layer.contains("Red_Visible") { lift(mut img) }
+    to_jpeg(img)
+}
+
+/// Bytes `from..from + length` of a file.
+priv fn fetch_range(url: str, from: u64, length: u64) -> Option<Vec<u8>> needs { http.Client, std.sys.Stdio } {
+    if length == 0 || length > 16000000 { return .None }
+    let req = http.ClientRequest.get(url)
+    if (try req.headers.set("Range", "bytes=$from-${from + length - 1}")).is_err() { return .None }
+    let body = fetch(move req)?
+    if body.len() > length { return .None }
+    .Some(body)
+}
+
+/// Reads just the tiles of the Sentinel scene that the frame touches, and reprojects them.
+priv fn draw_scene(cache: Shared<Mutex<Cache>>, p: Pick, f: Frame, span_km: f64) -> Option<Picture>
+    needs { http.Client, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let now = epoch()
+    let key = "head ${p.stamp}"
+    let cached = Shared.with_mutex(cache) { c => recall(c, key, now) }
+    let head = if cached is .Some(h) { h.clone() } else { fetch_range(p.stamp, 0, 65536)? }
+    let cog = try { parse_cog(head)? } catch { BadTiff { .. } => return .None }
+    Shared.with_mutex(cache) { c => remember(mut c, key, now + DAY, head) }
+
+    let level: Level = cog.levels[best_level(cog, span_km)].clone()
+    let grid = lattice(cog, level, f)
+    let w = window(grid, level)?
+    let jobs = tile_jobs(level, w)
+    if jobs.len() > 30 { return .None }
+    let url: str = p.stamp.clone()
+    let side = level.tile
+    let tiles: Vec<Option<Vec<u8>>> = std.tasks.par_map(jobs) { job =>
+        if fetch_range(url, job.offset, job.length) is .Some(packed) { open_tile(packed, side) } else { .None }
+    }
+    let raster: Vec<u8> = Vec.filled(w.w * w.h * 3, 0)
+    for i in 0..jobs.len() {
+        // A tile that failed to load must not pass for the black edge of the scene.
+        let .Some(tile) = tiles[i].clone() else { return .None }
+        paste(mut raster, w, level, jobs[i].index, tile)
+    }
+    let img = resample_window(raster, w, grid)
+    if !has_middle(img, true) { return .None }
+    .Some(Picture { jpeg: to_jpeg(img)?, time: p.time, white: whited_out(img) })
+}
+
+/// Draws a picture, stepping a weather satellite back in time past frames that are listed but
+/// still empty.
+priv fn draw(cache: Shared<Mutex<Cache>>, pick: Pick, lat: f64, lon: f64, span_km: f64) -> Option<Picture>
+    needs { http.Client, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let f = frame(lat, lon, span_km)
+    let p: Pick = pick.clone()
+    let tries: u64 = if p.kind is .Geostationary { 7 } else { 1 }
+    let step: i64 = if p.layer.starts_with("msg_") { 900 } else { 600 }
+    for _i in 0..tries {
+        let now = epoch()
+        let key = "jpeg ${p.layer} ${p.stamp} ${bounds(f)}"
+        let (kept, white) = Shared.with_mutex(cache) { c => (recall(c, key, now), recall(c, "white $key", now).is_some()) }
+        if kept is .Some(jpeg) { return .Some(Picture { jpeg: jpeg.clone(), time: p.time, white }) }
+        let shot: Option<Picture> = if p.feed is .Cog {
+            draw_scene(cache, p, f, span_km)
+        } else if draw_map(p, f) is .Some(jpeg) {
+            .Some(Picture { jpeg: jpeg.clone(), time: p.time })
+        } else { .None }
+        if shot is .Some(s) {
+            // Today's VIIRS mosaic can still gain a later pass, so nothing is kept for long.
+            Shared.with_mutex(cache) { c =>
+                remember(mut c, key, now + 900, s.jpeg)
+                if s.white { remember(mut c, "white $key", now + 900, "") }
+            }
+            return .Some(s.clone())
+        }
+        p.time -= step
+        p.stamp = rfc3339(p.time)
+    }
+    .None
+}
+
+test "an empty tile is not a picture, and a white scene is known for what it is" {
+    let clear = image.Image { w: 64, h: 64, pixels: Vec.filled(16384, 0) }
+    assert !has_middle(clear, true)
+    assert !whited_out(clear)
+    let cloud = image.Image { w: 64, h: 64, pixels: Vec.filled(16384, 255) }
+    assert !has_middle(cloud, false)
+    assert has_middle(cloud, true)
+    assert whited_out(cloud)
+    cloud.pixels[(32 * 64 + 32) * 4] = 9
+    assert has_middle(cloud, false)
+}

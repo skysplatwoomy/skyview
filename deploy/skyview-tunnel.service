@@ -1,0 +1,13 @@
+# A permanent address on your own domain. Create the tunnel first: see the README.
+[Unit]
+Description=Cloudflare tunnel to skyview
+After=skyview.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/cloudflared tunnel --no-autoupdate run --url http://127.0.0.1:8650 skyview
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

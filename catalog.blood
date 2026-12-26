@@ -1,0 +1,306 @@
+namespace skyview
+
+priv const DAY: i64 = 86400
+
+@derive(Copy, Eq)
+priv enum Kind { Sentinel, Geostationary, Night, Daylight }
+
+@derive(Copy, Eq)
+priv enum Feed { Cog, Gibs, Eumetsat }
+
+/// One picture that could be shown: a satellite's newest look at the place.
+priv struct Pick {
+    id: str
+    name: str
+    kind: Kind
+    feed: Feed
+    /// When the satellite looked. For a daily mosaic, the earliest pass that could be in it, so
+    /// an age is never understated.
+    time: i64
+    /// The upstream's own spelling of that time, or the image address for Sentinel.
+    stamp: str
+    layer: str
+    cloud: Option<f64> = .None
+    /// Ground width in km: usual, least, most.
+    span: f64
+    least: f64
+    most: f64
+}
+
+priv fn rfc3339(t: i64) -> str {
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: t * 1000000000 }), "%Y-%m-%dT%H:%M:%SZ")
+}
+
+priv fn parse_time(s: str) -> Option<i64> {
+    let full = if s.len() == 10 { "${s}T00:00:00Z" } else { s.clone() }
+    try { .Some(std.time.parse_rfc3339(full)?.ns / 1000000000) } catch { std.Malformed { .. } => .None }
+}
+
+// Sentinel-2
+
+priv fn stac_query(lat: f64, lon: f64, since: i64) -> str {
+    let x = std.text.fmt_f64_fixed(lon, 2)
+    let y = std.text.fmt_f64_fixed(lat, 2)
+    let day = rfc3339(since)
+    let out = r#"{"collections":["sentinel-2-l2a","sentinel-2-c1-l2a"],"limit":16,"sortby":[{"field":"properties.datetime","direction":"desc"}],"fields":{"include":["properties.datetime","properties.eo:cloud_cover","properties.proj:centroid","assets.visual.href"],"exclude":["links","geometry"]},"intersects":{"type":"Point","coordinates":["#
+    out.push("$x,$y]},\"datetime\":\"$day/..\"}")
+    out
+}
+
+priv fn trusted_scene(url: str) -> bool {
+    url.ends_with(".tif") && (url.starts_with("https://sentinel-cogs.s3.us-west-2.amazonaws.com/")
+        || url.starts_with("https://e84-earth-search-sentinel-data.s3.us-west-2.amazonaws.com/"))
+}
+
+/// The newest overpass, and within it the tile whose middle is closest to the place.
+priv fn newest_scene(json: [u8], lat: f64, lon: f64) -> Option<Pick> fails { std.json.Bad } {
+    let best: Option<Pick> = .None
+    let best_distance = 0.0
+    let items = std.json.Cursor.new(json).field("features")?
+    while items.next_elem()? is .Some(item) {
+        let p = item.field("properties")?
+        let href = item.field("assets")?.field("visual")?.field("href")?.as_str()?
+        let .Some(time) = parse_time(p.field("datetime")?.as_str()?) else { continue }
+        if !trusted_scene(href) { continue }
+        let distance = if p.opt_field("proj:centroid")? is .Some(c) {
+            let dx = (c.field("lon")?.as_f64()? - lon) * radians(lat).cos()
+            let dy = c.field("lat")?.as_f64()? - lat
+            dx * dx + dy * dy
+        } else { 9.0 }
+        let better = if best is .Some(b) {
+            time > b.time + 300 || (time > b.time - 300 && distance < best_distance)
+        } else { true }
+        if better {
+            best_distance = distance
+            best = .Some(Pick {
+                id: "sentinel", name: "Sentinel-2", kind: .Sentinel, feed: .Cog, time, stamp: href, layer: "",
+                cloud: p.opt_f64("eo:cloud_cover")?, span: 12.0, least: 4.0, most: 100.0
+            })
+        }
+    }
+    best
+}
+
+priv fn sentinel(cache: Shared<Mutex<Cache>>, lat: f64, lon: f64, now: i64) -> Option<Pick>
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let req = http.ClientRequest.post("https://earth-search.aws.element84.com/v1/search")
+        .with_json_body(stac_query(lat, lon, now - 15 * DAY))
+    let key = "stac ${std.text.fmt_f64_fixed(lat, 2)} ${std.text.fmt_f64_fixed(lon, 2)}"
+    let body = fetch_cached(cache, key, move req, 600)?
+    try { newest_scene(body, lat, lon)? } catch { std.json.Bad { .. } => .None }
+}
+
+// Geostationary weather satellites
+
+priv struct Bird { id: str, name: str, lon: f64, feed: Feed, day: str, night: str, penalty: f64 = 0.0 }
+
+priv fn birds() -> Vec<Bird> {
+    [
+        Bird { id: "goes-east", name: "GOES-East", lon: -75.2, feed: .Gibs, day: "GOES-East_ABI_GeoColor", night: "GOES-East_ABI_GeoColor" },
+        Bird { id: "goes-west", name: "GOES-West", lon: -137.0, feed: .Gibs, day: "GOES-West_ABI_GeoColor", night: "GOES-West_ABI_GeoColor" },
+        Bird { id: "meteosat", name: "Meteosat-12", lon: 0.0, feed: .Eumetsat, day: "mtg_fd:rgb_geocolour", night: "mtg_fd:rgb_geocolour" },
+        Bird { id: "meteosat-io", name: "Meteosat Indian Ocean", lon: 45.5, feed: .Eumetsat, day: "msg_iodc:rgb_naturalenhncd", night: "msg_iodc:ir108", penalty: 12.0 },
+        Bird { id: "himawari", name: "Himawari", lon: 140.7, feed: .Gibs, day: "Himawari_AHI_Band3_Red_Visible_1km", night: "Himawari_AHI_Band13_Clean_Infrared", penalty: 6.0 },
+    ]
+}
+
+/// The satellite that sees this place most squarely, or none near the poles. The ones without
+/// a round-the-clock colour picture have to win by a margin.
+priv fn best_bird(lat: f64, lon: f64) -> Option<Bird> {
+    let best: Option<Bird> = .None
+    let least = 72.0
+    for b in birds() {
+        let angle = view_angle(lat, lon, b.lon)
+        if angle <= 72.0 && (best.is_none() || angle + b.penalty < least) {
+            least = angle + b.penalty
+            best = .Some(b.clone())
+        }
+    }
+    best
+}
+
+/// The end of the last period in a list such as `a/b/PT10M,c/d/PT10M`.
+priv fn last_time(domain: str) -> Option<i64> {
+    let spans = domain.split(",")
+    if spans.is_empty() { return .None }
+    let parts = spans[spans.len() - 1].split("/")
+    let which: u64 = if parts.len() > 1 { 1 } else { 0 }
+    parse_time(parts[which].trim())
+}
+
+/// The text between two markers.
+priv fn between(s: str, open: str, close: str) -> Option<str> {
+    try {
+        let from = s.find(open)? + open.len()
+        .Some(s[from..s.find_from(close, from)?].clone())
+    } catch { NotFound { .. } => .None }
+}
+
+priv fn geostationary(cache: Shared<Mutex<Cache>>, lat: f64, lon: f64, now: i64) -> Option<Pick>
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let bird = best_bird(lat, lon)?
+    let layer = if sun_elevation(lat, lon, now) > 8.0 { bird.day.clone() } else { bird.night.clone() }
+    let time: i64 = if bird.feed is .Gibs {
+        let grid = if layer.ends_with("Infrared") { "GoogleMapsCompatible_Level6" } else { "GoogleMapsCompatible_Level7" }
+        let url = "https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/1.0.0/$layer/default/$grid/all/${rfc3339(now - DAY)}--${rfc3339(now + DAY)}.xml"
+        let body = fetch_cached(cache, "time $layer", http.ClientRequest.get(url), 120)?
+        last_time(between(std.text.from_utf8_lossy(body), "<Domain>", "</Domain>")?)?
+    } else {
+        let path = layer.replace(":", "/")
+        let url = "https://view.eumetsat.int/geoserver/$path/ows?service=WMS&request=GetCapabilities&version=1.3.0"
+        let body = fetch_cached(cache, "time $layer", http.ClientRequest.get(url), 120)?
+        parse_time(between(std.text.from_utf8_lossy(body), "<Dimension name=\"time\" default=\"", "\"")?)?
+    }
+    .Some(Pick {
+        id: bird.id.clone(), name: bird.name.clone(), kind: .Geostationary, feed: bird.feed, time,
+        stamp: rfc3339(time), layer, span: 900.0, least: 300.0, most: 4000.0
+    })
+}
+
+// VIIRS, on the polar orbiters NOAA-20 and NOAA-21
+
+/// Turns the list of passes over a place into daily-mosaic pictures, newest first. A mosaic is
+/// dated by its earliest matching pass.
+priv fn viirs_picks(json: [u8]) -> Vec<Pick> fails { std.json.Bad } {
+    let out: Vec<Pick> = []
+    let items = std.json.Cursor.new(json).field("feed")?.field("entry")?
+    while items.next_elem()? is .Some(item) {
+        let start = item.field("time_start")?.as_str()?
+        let .Some(time) = parse_time(start) else { continue }
+        let craft = if item.field("producer_granule_id")?.as_str()?.starts_with("VJ202") { "NOAA21" } else { "NOAA20" }
+        let light = item.field("day_night_flag")?.as_str()?
+        if light != "DAY" && light != "NIGHT" { continue }
+        let dark = light == "NIGHT"
+        let layer = if dark { "VIIRS_${craft}_DayNightBand" } else { "VIIRS_${craft}_CorrectedReflectance_TrueColor" }
+        let stamp = start[0..10].clone()
+        let seen = false
+        for p in mut out {
+            if p.layer == layer && p.stamp == stamp {
+                p.time = std.num.min(p.time, time)
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(Pick {
+                id: if dark { "viirs-night" } else { "viirs-day" },
+                name: if dark { "VIIRS night" } else { "VIIRS daytime" },
+                kind: if dark { .Night } else { .Daylight },
+                feed: .Gibs, time, stamp, layer, span: 400.0, least: 100.0, most: 2000.0
+            })
+        }
+    }
+    out.sort_by { a, b => b.time.cmp(a.time) }
+    out
+}
+
+priv fn viirs(cache: Shared<Mutex<Cache>>, lat: f64, lon: f64, now: i64) -> Vec<Pick>
+    needs { http.Client, std.sys.Stdio, std.sys.Clock } {
+    let x = std.text.fmt_f64_fixed(lon, 2)
+    let y = std.text.fmt_f64_fixed(lat, 2)
+    let since = rfc3339(now - 30 * 3600)
+    let url = "https://cmr.earthdata.nasa.gov/search/granules.json?short_name%5B%5D=VJ102DNB_NRT&short_name%5B%5D=VJ202DNB_NRT&point=$x,$y&temporal=$since,&sort_key=-start_date&page_size=60"
+    let .Some(body) = fetch_cached(cache, "cmr $y $x", http.ClientRequest.get(url), 300) else { return [] }
+    try { viirs_picks(body)? } catch { std.json.Bad { .. } => [] }
+}
+
+// Choosing
+
+/// Lower is better. Sentinel while it is under a day old; then, in the dark, VIIRS from this
+/// same night; then the weather satellite; then any other VIIRS under a day old.
+priv fn rank(p: Pick, lat: f64, lon: f64, now: i64) -> u64 {
+    if now - p.time > DAY { return 4 }
+    match p.kind {
+        .Sentinel => 0,
+        .Night if same_night(lat, lon, p.time, now) => 1,
+        .Geostationary => 2,
+        _ => 3,
+    }
+}
+
+priv fn order(mut picks: Vec<Pick>, lat: f64, lon: f64, now: i64) {
+    picks.sort_by { a, b =>
+        let (x, y) = (rank(a, lat, lon, now), rank(b, lat, lon, now))
+        if x != y { x.cmp(y) } else { b.time.cmp(a.time) }
+    }
+}
+
+/// Every picture available for a place, best first.
+priv fn survey(cache: Shared<Mutex<Cache>>, lat: f64, lon: f64, now: i64) -> Vec<Pick>
+    needs { http.Client, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let (scene, bird, polar) = all {
+        sentinel(cache, lat, lon, now),
+        geostationary(cache, lat, lon, now),
+        viirs(cache, lat, lon, now),
+    }
+    let picks = polar
+    if scene is .Some(p) { picks.push(p.clone()) }
+    if bird is .Some(p) { picks.push(p.clone()) }
+    order(mut picks, lat, lon, now)
+    picks
+}
+
+priv fn sample(kind: Kind, time: i64) -> Pick {
+    Pick { id: "x", name: "x", kind, feed: .Gibs, time, stamp: "", layer: "", span: 1.0, least: 1.0, most: 1.0 }
+}
+
+priv fn winner(move picks: Vec<Pick>, now: i64) -> Kind {
+    order(mut picks, 51.5, 0.0, now)
+    picks[0].kind
+}
+
+test "the policy: fresh Sentinel, tonight's VIIRS, weather satellite, stale things last" {
+    let night = 1797818400 // 2026-12-21 02:00 in London
+    let noon = night + 36000
+    let hour = 3600
+    assert winner([sample(.Geostationary, night), sample(.Sentinel, night - 14 * hour)], night) is .Sentinel
+    assert winner([sample(.Geostationary, night), sample(.Sentinel, night - 25 * hour)], night) is .Geostationary
+    assert winner([sample(.Geostationary, night), sample(.Night, night - hour)], night) is .Night
+    // Last night's pass is not "recent" once the sun has been up.
+    assert winner([sample(.Geostationary, noon), sample(.Night, night)], noon) is .Geostationary
+    assert winner([sample(.Night, night - 24 * hour), sample(.Geostationary, night)], night) is .Geostationary
+    // Near the poles there is no weather satellite.
+    assert winner([sample(.Sentinel, noon - 50 * hour), sample(.Daylight, noon - 3 * hour)], noon) is .Daylight
+}
+
+test "each region gets a satellite that can see it" {
+    assert bird_id(40.7, -74.0) == "goes-east"
+    assert bird_id(37.8, -122.4) == "goes-west"
+    assert bird_id(51.5, -0.12) == "meteosat"
+    assert bird_id(28.6, 77.2) == "meteosat-io"
+    assert bird_id(35.7, 139.7) == "himawari"
+    assert bird_id(-33.9, 151.2) == "himawari"
+    assert bird_id(80.0, 0.0) == ""
+}
+
+priv fn bird_id(lat: f64, lon: f64) -> str {
+    if best_bird(lat, lon) is .Some(b) { b.id.clone() } else { "" }
+}
+
+test "time lists" {
+    assert last_time("2026-12-25/2026-12-25T02:30:00Z/PT10M,2026-12-25T02:50:00Z/2026-12-26T01:40:00Z/PT10M") == .Some(1798249200)
+    assert last_time("2026-12-26") == .Some(1798243200)
+    assert last_time("").is_none()
+    assert rfc3339(1798249200) == "2026-12-26T01:40:00Z"
+}
+
+test "a VIIRS mosaic is dated by its earliest pass" {
+    let json = r#"{"feed":{"entry":[
+        {"producer_granule_id":"VJ202DNB_NRT.A","time_start":"2026-12-25T03:24:00.000Z","day_night_flag":"NIGHT"},
+        {"producer_granule_id":"VJ202DNB_NRT.A","time_start":"2026-12-25T01:42:00.000Z","day_night_flag":"NIGHT"},
+        {"producer_granule_id":"VJ102DNB_NRT.A","time_start":"2026-12-25T12:24:00.000Z","day_night_flag":"DAY"}]}}"#
+    let picks = viirs_picks(json)?
+    assert picks.len() == 2
+    assert picks[0].layer == "VIIRS_NOAA20_CorrectedReflectance_TrueColor"
+    assert picks[1].layer == "VIIRS_NOAA21_DayNightBand" && picks[1].stamp == "2026-12-25"
+    assert rfc3339(picks[1].time) == "2026-12-25T01:42:00Z"
+}
+
+test "scenes: newest overpass, closest tile, known hosts only" {
+    let json = r#"{"features":[
+        {"properties":{"datetime":"2026-12-26T11:00:00Z","proj:centroid":{"lat":51.0,"lon":0.0}},"assets":{"visual":{"href":"https://evil.example/TCI.tif"}}},
+        {"properties":{"datetime":"2026-12-25T11:00:10Z","eo:cloud_cover":7.5,"proj:centroid":{"lat":52.0,"lon":0.0}},"assets":{"visual":{"href":"https://sentinel-cogs.s3.us-west-2.amazonaws.com/far.tif"}}},
+        {"properties":{"datetime":"2026-12-25T11:00:00Z","eo:cloud_cover":3,"proj:centroid":{"lat":51.4,"lon":0.0}},"assets":{"visual":{"href":"https://sentinel-cogs.s3.us-west-2.amazonaws.com/near.tif"}}}]}"#
+    let .Some(p) = newest_scene(json, 51.5, 0.0)? else { assert false; return }
+    assert p.stamp.ends_with("near.tif")
+    assert p.cloud == .Some(3.0)
+}

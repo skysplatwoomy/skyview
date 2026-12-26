@@ -1,0 +1,205 @@
+namespace skyview
+
+/// The whole site: one picture, edge to edge, and a caption that says what it is and how old.
+priv fn page() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,">
+<title>Above you now</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{background:#10141a;color:#fff;font:16px/1.45 system-ui,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;overflow:hidden}
+.sky{position:fixed;inset:0;overflow:hidden}
+.sky>*{position:absolute;left:50%;top:50%;width:max(100vw,100dvh);height:max(100vw,100dvh);max-width:none;transform:translate(-50%,-50%)}
+.sky img{object-fit:cover;transition:opacity .4s}
+#lines{opacity:.85;filter:contrast(2)}
+#pin{width:22px;height:22px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 0 1.5px #000,inset 0 0 0 1.5px #000}
+main{position:fixed;left:max(16px,env(safe-area-inset-left));bottom:max(16px,env(safe-area-inset-bottom));width:min(400px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;background:#10141af0;border-radius:14px;padding:18px 20px}
+h1{font-size:30px;line-height:1.1;font-weight:650;margin:0;letter-spacing:-.01em;text-wrap:balance}
+p{margin:6px 0 0}
+#what{color:#c3ccd8;font-size:15px}
+#old{color:#ffb38a}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+button,input{font:inherit;color:inherit;min-height:44px;border-radius:10px;border:1px solid #4a5666;background:#1d2530;padding:0 14px}
+button{cursor:pointer}
+button:hover{background:#2a3544}
+button[aria-pressed=true]{background:#fff;color:#10141a;border-color:#fff}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid #7cc4ff;outline-offset:2px}
+#choices button{display:grid;text-align:left;padding:6px 12px;line-height:1.25;font-size:15px}
+#choices small{font-size:13px;opacity:.8}
+form{display:flex;gap:8px;margin-top:14px}
+input{flex:1;width:100%}
+#found{display:grid;gap:6px;margin-top:8px}
+#found button{text-align:left;padding:8px 14px}
+.square{width:44px;padding:0;font-size:20px}
+#busy{position:fixed;left:0;top:0;height:3px;width:100%;background:#7cc4ff;transform-origin:0 0;animation:run 9s cubic-bezier(.1,.7,.2,1) forwards}
+@keyframes run{from{transform:scaleX(0)}to{transform:scaleX(.95)}}
+footer{color:#9aa6b5;font-size:13px;margin-top:14px}
+@media(max-width:600px){main{left:0;right:0;bottom:0;width:100%;border-radius:14px 14px 0 0;max-height:62dvh;padding-bottom:max(16px,env(safe-area-inset-bottom))}h1{font-size:25px}.sky{bottom:30dvh}.sky>*{width:max(100vw,70dvh);height:max(100vw,70dvh)}#pin{width:22px;height:22px}}
+@media(prefers-reduced-motion:reduce){.sky img{transition:none}#busy{animation:none;transform:scaleX(.5)}}
+</style>
+<div class="sky"><img id="shot" alt="" hidden><img id="lines" alt="" hidden><div id="pin" hidden></div></div>
+<div id="busy" hidden></div>
+<main>
+<div aria-live="polite">
+<h1 id="age">Finding where you are</h1>
+<p id="old" hidden></p>
+<p id="what">Your browser will ask to share your location. It is rounded to about 1 km before it leaves this page.</p>
+</div>
+<div class="row" id="choices" hidden></div>
+<div class="row" id="tools" hidden>
+<button id="closer" class="square" aria-label="Closer">+</button>
+<button id="wider" class="square" aria-label="Wider">&minus;</button>
+<button id="outline" aria-pressed="true">Coastlines</button>
+<button id="move">Change place</button>
+</div>
+<div id="finder" hidden>
+<form id="search"><input id="q" aria-label="Town or coordinates" placeholder="Town, or 51.50, -0.12" autocomplete="off" maxlength="80"><button>Go</button></form>
+<div id="found"></div>
+<div class="row"><button id="here">Use my location</button></div>
+</div>
+<footer id="credit" hidden></footer>
+</main>
+<script>
+{
+const id=n=>document.getElementById(n);
+const el=(tag,text)=>{const e=document.createElement(tag);e.textContent=text;return e};
+const about={
+ sentinel:v=>'A colour photograph with 10 m pixels.'+(v.cloud>=0?' The whole scene is '+Math.round(v.cloud)+'% cloud.':''),
+ weather:v=>'From a weather satellite that sends a new picture about every 10 minutes.'+(v.dark&&v.id!=='himawari'?' After dark, clouds are live infrared and city lights are a fixed background.':''),
+ infrared:()=>'Infrared from a weather satellite, so clouds show up in the dark.',
+ night:()=>'City lights and moonlit cloud from the latest night pass.',
+ day:()=>'A colour photograph from a daily pass, with 250 m pixels.'
+};
+const credit={sentinel:'Contains modified Copernicus Sentinel data, via Element 84 Earth Search.',meteosat:'Contains modified EUMETSAT Meteosat data.','meteosat-io':'Contains modified EUMETSAT Meteosat data.'};
+let place=null,view=null,source='',span=0,loaded=0,ticket=0,address='';
+function ago(t){
+ const m=Math.max(0,Math.round((Date.now()/1000-t)/60));
+ if(m<60)return m+(m===1?' minute':' minutes');
+ const h=Math.round(m/60);
+ if(h<48)return h+(h===1?' hour':' hours');
+ return Math.round(h/24)+' days';
+}
+function clock(t){
+ const d=new Date(t*1000),same=d.toDateString()===new Date().toDateString();
+ return d.toLocaleString([],same?{hour:'2-digit',minute:'2-digit'}:{weekday:'short',day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
+}
+function caption(){
+ if(!view)return;
+ const mosaic=view.kind==='night'||view.kind==='day';
+ id('age').textContent=(mosaic?'At most ':'')+ago(view.time)+' old';
+ const late=view.auto&&Date.now()/1000-view.time>86400;
+ id('old').textContent=late?(mosaic?'Part of this may be more than 24 hours old. Nothing fresher has arrived.':'Nothing from the last 24 hours has arrived for this place.'):view.auto&&view.white?'Sentinel-2 passed '+ago(view.white)+' ago but saw only white cloud or snow.':'';
+ id('old').hidden=!id('old').textContent;
+ id('what').textContent=view.name+', '+clock(view.time)+' your time. '+about[view.kind](view)+' '+(view.span<20?view.span.toFixed(0):Math.round(view.span/10)*10)+' km across.';
+ id('credit').textContent=credit[view.id]||'Imagery from NASA GIBS and LANCE, part of NASA ESDIS.';
+ id('credit').hidden=false;
+ const box=id('choices');
+ box.replaceChildren(...[{id:'',name:'Latest'},...view.options].map(o=>{
+  const b=el('button',o.name);
+  b.append(el('small',o.id?ago(o.time)+' old':'Picked for you'));
+  b.setAttribute('aria-pressed',String(o.id===source));
+  b.onclick=()=>{source=o.id;span=0;load()};
+  return b;
+ }));
+ box.hidden=id('tools').hidden=false;
+ id('closer').disabled=view.span<=view.least;
+ id('wider').disabled=view.span>=view.most;
+}
+function pin(){
+ if(!view||!place)return;
+ const side=id('shot').offsetWidth/view.span,rad=Math.PI/180;
+ const x=(place.lon-view.lon)*111.32*Math.cos(view.lat*rad)*side,y=(view.lat-place.lat)*111.32*side;
+ id('pin').style.transform='translate(calc(-50% + '+x+'px),calc(-50% + '+y+'px))';
+ id('pin').hidden=false;
+}
+function query(extra){
+ return new URLSearchParams({lat:place.lat.toFixed(2),lon:place.lon.toFixed(2),...extra}).toString();
+}
+async function load(quiet){
+ if(!place)return;
+ const mine=++ticket;
+ id('busy').hidden=!!quiet;
+ if(!view){id('age').textContent='Fetching the newest picture';id('what').textContent='Checking each satellite that can see this place.'}
+ try{
+  const ask={};
+  if(source)ask.source=source;
+  if(span)ask.span=span;
+  const r=await fetch('/latest.jpg?'+query(ask),{cache:'no-store'});
+  if(mine!==ticket)return;
+  if(!r.ok)throw Error(r.status===503?'Busy just now. Try again in a few seconds.':r.status===502?'That satellite has no picture of this place right now. Try another one.':'The server could not answer. Try again in a moment.');
+  const next=JSON.parse(r.headers.get('X-View')),blob=await r.blob();
+  if(mine!==ticket)return;
+  const url=URL.createObjectURL(blob),shot=id('shot');
+  shot.src=url;
+  await shot.decode();
+  if(address)URL.revokeObjectURL(address);
+  address=url;
+  view=next;loaded=Date.now();
+  shot.alt='Satellite picture from '+view.name;
+  shot.hidden=false;
+  id('finder').hidden=true;
+  caption();pin();lines();
+ }catch(e){
+  if(mine!==ticket)return;
+  if(!quiet){
+   if(view)caption();else{id('age').textContent='No picture yet';id('finder').hidden=false}
+   id('what').textContent=e instanceof TypeError?'The connection dropped. Check your network, then try again.':e.message;
+   if(!view)id('choices').replaceChildren(Object.assign(el('button','Try again'),{onclick:()=>load()})),id('choices').hidden=false;
+  }
+ }finally{if(mine===ticket)id('busy').hidden=true}
+}
+function lines(){
+ const on=id('outline').getAttribute('aria-pressed')==='true'&&view&&view.span>=100,l=id('lines');
+ id('outline').hidden=!view||view.span<100;
+ l.hidden=true;
+ if(on){l.onload=()=>{l.hidden=false};l.onerror=()=>{l.hidden=true};l.src='/outlines.png?'+query({span:view.span})}
+}
+function go(lat,lon){
+ place={lat:Math.max(-85,Math.min(85,lat)),lon:((lon+540)%360)-180};
+ view=null;source='';span=0;
+ id('credit').hidden=id('choices').hidden=id('tools').hidden=true;
+ id('found').replaceChildren();
+ load();
+}
+function locate(){
+ if(!navigator.geolocation)return lost('This browser cannot share a location. Enter a town instead.');
+ id('age').textContent='Finding where you are';
+ navigator.geolocation.getCurrentPosition(p=>go(p.coords.latitude,p.coords.longitude),
+  e=>lost(e.code===1?'Location is turned off for this page. Enter a town, or allow location and try again.':'Your device could not work out where it is. Enter a town instead.'),
+  {timeout:12000,maximumAge:600000});
+}
+function lost(text){id('age').textContent='Where should we look?';id('what').textContent=text;id('finder').hidden=false;id('q').focus()}
+id('search').onsubmit=async e=>{
+ e.preventDefault();
+ const q=id('q').value.trim(),at=q.match(/^(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)$/),out=id('found');
+ if(at&&Math.abs(at[1])<=90&&Math.abs(at[2])<=180)return go(+at[1],+at[2]);
+ if(q.length<2)return out.replaceChildren(el('p','Type at least two letters.'));
+ try{
+  const r=await fetch('/places?'+new URLSearchParams({q}));
+  if(!r.ok)throw 0;
+  const list=(await r.json()).results||[];
+  if(!list.length)return out.replaceChildren(el('p','No town by that name. Check the spelling or enter coordinates.'));
+  out.replaceChildren(...list.map(p=>Object.assign(el('button',[p.name,p.admin1,p.country].filter(Boolean).join(', ')),{onclick:()=>go(p.latitude,p.longitude)})));
+ }catch{out.replaceChildren(el('p','Town search is not answering. Coordinates still work.'))}
+};
+id('here').onclick=locate;
+id('move').onclick=()=>{const f=id('finder');f.hidden=!f.hidden;if(!f.hidden)id('q').focus()};
+id('closer').onclick=()=>{span=Math.max(view.least,view.span/2);load()};
+id('wider').onclick=()=>{span=Math.min(view.most,view.span*2);load()};
+id('outline').onclick=e=>{const b=e.currentTarget;b.setAttribute('aria-pressed',String(b.getAttribute('aria-pressed')!=='true'));lines()};
+addEventListener('resize',pin);
+setInterval(()=>{caption();if(!document.hidden&&Date.now()-loaded>240000)load(true)},60000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&view&&Date.now()-loaded>240000)load(true)});
+locate();
+}
+</script>
+</html>
+"#
+}
