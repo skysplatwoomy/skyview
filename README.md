@@ -175,3 +175,8 @@ header is JSON with the satellite, the time taken and what else is available.
 - Town search by [Open-Meteo](https://open-meteo.com), using GeoNames.
 
 Each has its own terms. Check them before you run this for a lot of people or commercially.
+
+## License
+
+The code is under the [MIT License](LICENSE). The satellite pictures, including those in `docs/`,
+stay under their providers' terms.
